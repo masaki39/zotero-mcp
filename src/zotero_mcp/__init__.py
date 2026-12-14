@@ -205,6 +205,9 @@ async def zotero_get_item(itemKey: str) -> str:
         result_lines.append(f"Book Title: {item_data['bookTitle']}")
     if item_data.get("DOI"):
         result_lines.append(f"DOI: {item_data['DOI']}")
+    for field in ("PMID", "PMCID", "citationKey"):
+        if item_data.get(field):
+            result_lines.append(f"{field}: {item_data[field]}")
     if item_data.get("ISBN"):
         result_lines.append(f"ISBN: {item_data['ISBN']}")
     if item_data.get("ISSN"):
@@ -221,6 +224,9 @@ async def zotero_get_item(itemKey: str) -> str:
         result_lines.append(f"Publisher: {item_data['publisher']}")
     if item_data.get("language"):
         result_lines.append(f"Language: {item_data['language']}")
+    if item_data.get("extra"):
+        result_lines.append("Extra:")
+        result_lines.extend(f"  {line}" for line in item_data["extra"].splitlines())
     if item_data.get("abstractNote"):
         result_lines.append(f"\nAbstract:")
         result_lines.append(item_data['abstractNote'])
@@ -231,6 +237,20 @@ async def zotero_get_item(itemKey: str) -> str:
         result_lines.append(f"\nDate Added: {item_data['dateAdded']}")
     if item_data.get("dateModified"):
         result_lines.append(f"Date Modified: {item_data['dateModified']}")
+    if meta.get("numChildren"):
+        children = await make_zotero_request(f"items/{itemKey}/children")
+        if isinstance(children, list) and children:
+            result_lines.append("\nChild items:")
+            for child in children:
+                c = child.get("data", {})
+                if c.get("itemType") == "attachment":
+                    label = c.get("filename") or c.get("title") or "attachment"
+                    result_lines.append(f"- [attachment] {label} ({c.get('contentType', '?')}, key: {c.get('key', '?')})")
+                elif c.get("itemType") == "note":
+                    note_text = re.sub(r'<[^>]+>', '', c.get("note", "")).strip()
+                    result_lines.append(f"- [note] {note_text[:80]} (key: {c.get('key', '?')})")
+                else:
+                    result_lines.append(f"- [{c.get('itemType', '?')}] (key: {c.get('key', '?')})")
     return "\n".join(result_lines)
 
 
@@ -344,18 +364,19 @@ def _find_duplicate(
     doi: str = "",
     pmid: str = "",
     title: str = "",
-) -> str | None:
-    """Return the key of an existing item matching DOI, PMID (in `extra`) or normalized title."""
+) -> tuple[str, str] | None:
+    """Return (key, matched_by) of an existing item matching DOI, PMID (PMID field, or `PMID:` in Extra
+    for older Zotero versions) or normalized title."""
     doi = doi.strip().lower()
     pmid_re = re.compile(rf'^\s*PMID:\s*{re.escape(pmid)}\s*$', re.MULTILINE) if pmid else None
     norm_title = _normalize_title(title) if title else ""
     for data in library:
         if doi and data.get("DOI", "").strip().lower() == doi:
-            return data.get("key", "?")
-        if pmid_re and pmid_re.search(data.get("extra", "")):
-            return data.get("key", "?")
+            return data.get("key", "?"), "DOI"
+        if pmid and (str(data.get("PMID", "")).strip() == pmid or (pmid_re and pmid_re.search(data.get("extra", "")))):
+            return data.get("key", "?"), "PMID"
         if norm_title and _normalize_title(data.get("title", "")) == norm_title:
-            return data.get("key", "?")
+            return data.get("key", "?"), "title"
     return None
 
 
@@ -623,9 +644,9 @@ async def _add_doi(
     message = crossref_data.get("message", {})
     canonical_doi = message.get("DOI", doi)
 
-    found_key = _find_duplicate(library, doi=canonical_doi, pmid=pmid)
-    if found_key:
-        return f"Item already exists in Zotero (key: {found_key})."
+    found = _find_duplicate(library, doi=canonical_doi, pmid=pmid)
+    if found:
+        return f"Item already exists in Zotero (key: {found[0]}, matched by {found[1]})."
 
     zotero_item = _crossref_to_zotero_item(message)
     extra = ([f"PMID: {pmid}"] if pmid else []) + ([f"PMCID: {pmcid}"] if pmcid else [])
@@ -689,9 +710,9 @@ async def add_item_by_pmid(pmid: str, attach_pdf: bool = False) -> str:
             # DOI not registered in CrossRef: fall back to PubMed metadata
 
         zotero_item = _pubmed_to_zotero_item(record)
-        found_key = _find_duplicate(library, doi=doi, pmid=p, title=zotero_item.get("title", ""))
-        if found_key:
-            lines.append(f"PMID {p}: Item already exists in Zotero (key: {found_key}).")
+        found = _find_duplicate(library, doi=doi, pmid=p, title=zotero_item.get("title", ""))
+        if found:
+            lines.append(f"PMID {p}: Item already exists in Zotero (key: {found[0]}, matched by {found[1]}).")
             continue
         if doi:
             zotero_item["DOI"] = doi

@@ -36,11 +36,11 @@ Add the following to your MCP client configuration file (e.g., `mcp.json` for Cl
 | Tool | Parameters | Description |
 |------|------------|-------------|
 | `zotero_search_items` | `q` (optional) | Search items in your Zotero library by author name or title. Returns up to 30 matching items (excluding attachments). |
-| `zotero_get_item` | `itemKey` (required) | Retrieve detailed information about a specific item including title, authors, publication info, abstract, tags, etc. |
+| `zotero_get_item` | `itemKey` (required) | Retrieve detailed information about a specific item including title, authors, publication info, PMID/PMCID, citation key, Extra, abstract, tags, and child items (attachments and notes). |
 | `zotero_read_pdf` | `itemKey` (required), `page_number` (optional), `attachment_index` (optional, default=1) | Extract text from a PDF attachment. Specify a page number to read a single page, or omit to read all pages. Use `attachment_index` to select among multiple PDFs. |
 | `confirm_doi` | `doi` (required) | Fetch metadata for a DOI from CrossRef. Use this to validate a DOI before adding it to Zotero. |
 | `add_item_by_doi` | `doi` (required), `attach_pdf` (optional, default=false) | Add an item to Zotero by DOI. Validates via CrossRef and checks for duplicates before adding. With `attach_pdf`, also attaches an open-access PDF (see below). |
-| `add_item_by_pmid` | `pmid` (required; one or more PMIDs separated by commas/spaces), `attach_pdf` (optional, default=false) | Add items to Zotero by PubMed ID. If the article has a DOI, CrossRef metadata is used (same as `add_item_by_doi`, with `PMID:` added to Extra); otherwise the item is built from PubMed metadata. Duplicates (same DOI, `PMID:` in Extra, or identical title) are skipped. |
+| `add_item_by_pmid` | `pmid` (required; one or more PMIDs separated by commas/spaces), `attach_pdf` (optional, default=false) | Add items to Zotero by PubMed ID. If the article has a DOI, CrossRef metadata is used (same as `add_item_by_doi`, with `PMID:` added to Extra); otherwise the item is built from PubMed metadata. Duplicates (same DOI, same PMID, or identical title) are skipped, and the message says which one matched. |
 | `find_oa_pdf` | `doi` and/or `pmcid` | Find open-access PDF URLs (PMC Open Access subset, plus Unpaywall if `UNPAYWALL_EMAIL` is set). Read-only. |
 
 ### Open-access PDF attachment
