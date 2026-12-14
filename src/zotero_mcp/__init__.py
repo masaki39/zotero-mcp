@@ -13,7 +13,7 @@ import hashlib
 import html
 from pathlib import Path
 
-__version__ = "0.5.0"
+__version__ = "0.5.1"
 
 INSTRUCTIONS = """Tools for the user's local Zotero desktop library (Zotero must be running).
 
@@ -611,11 +611,13 @@ async def _pmc_pdf_url(pmcid: str) -> str:
     return pdf_url
 
 
-async def _unpaywall_pdf_urls(doi: str) -> list[str]:
-    """Return OA PDF URLs from Unpaywall. Requires the UNPAYWALL_EMAIL environment variable."""
+async def _unpaywall_lookup(doi: str) -> tuple[list[str], str]:
+    """Return (OA PDF URLs, status note) from Unpaywall. Requires the UNPAYWALL_EMAIL environment variable."""
     email = os.environ.get("UNPAYWALL_EMAIL", "").strip()
-    if not email or not doi:
-        return []
+    if not email:
+        return [], "skipped (UNPAYWALL_EMAIL is not set)"
+    if not doi:
+        return [], "skipped (no DOI)"
     async with httpx.AsyncClient() as client:
         try:
             response = await client.get(
@@ -624,45 +626,79 @@ async def _unpaywall_pdf_urls(doi: str) -> list[str]:
                 headers={"User-Agent": USER_AGENT},
                 timeout=30.0,
             )
+            if response.status_code == 404:
+                return [], "DOI not known to Unpaywall"
             response.raise_for_status()
             data = response.json()
-        except Exception:
-            return []
+        except Exception as e:
+            return [], f"request failed ({e.__class__.__name__})"
+    if not data.get("is_oa"):
+        return [], "no open-access version (closed access)"
     locations = [data.get("best_oa_location") or {}] + (data.get("oa_locations") or [])
     urls: list[str] = []
+    landing: list[str] = []
     for loc in locations:
-        url = (loc or {}).get("url_for_pdf")
+        loc = loc or {}
+        url = loc.get("url_for_pdf")
         if url and url not in urls:
             urls.append(url)
-    return urls
+        page = loc.get("url_for_landing_page") or loc.get("url")
+        if not url and page and page not in landing:
+            landing.append(page)
+    if urls:
+        return urls, f"{len(urls)} PDF URL(s)"
+    return [], "open access, but no direct PDF link" + (f" (landing page: {landing[0]})" if landing else "")
 
 
-async def _find_oa_pdf_urls(doi: str = "", pmcid: str = "") -> list[tuple[str, str]]:
-    """Return candidate (source, url) pairs for an open-access PDF."""
+async def _unpaywall_pdf_urls(doi: str) -> list[str]:
+    return (await _unpaywall_lookup(doi))[0]
+
+
+async def _find_oa_pdf_urls(doi: str = "", pmcid: str = "", log: list[str] | None = None) -> list[tuple[str, str]]:
+    """Return candidate (source, url) pairs for an open-access PDF. If `log` is given, a line per source
+    describing what was checked and found is appended to it."""
+    log = log if log is not None else []
     candidates: list[tuple[str, str]] = []
     if not pmcid and doi:
         pmcid = await _doi_to_pmcid(doi)
+        if not pmcid:
+            log.append("PMC: no PMCID for this DOI (not in PubMed Central)")
+    elif not pmcid:
+        log.append("PMC: skipped (no DOI or PMCID)")
     if pmcid:
         url = await _pmc_pdf_url(pmcid)
         if url:
             candidates.append((f"PMC ({pmcid})", url))
-    for url in await _unpaywall_pdf_urls(doi):
-        candidates.append(("Unpaywall", url))
+            log.append(f"PMC: {pmcid} found in the Open Access subset")
+        else:
+            log.append(f"PMC: {pmcid} is not in the PMC Open Access subset (no redistributable PDF)")
+    urls, note = await _unpaywall_lookup(doi)
+    log.append(f"Unpaywall: {note}")
+    candidates.extend(("Unpaywall", url) for url in urls)
     return candidates
+
+
+async def _download_pdf_checked(url: str) -> tuple[bytes | None, str]:
+    """Download a URL. Returns (PDF bytes, "") or (None, reason)."""
+    async with httpx.AsyncClient(follow_redirects=True) as client:
+        try:
+            response = await client.get(url, headers={"User-Agent": USER_AGENT}, timeout=60.0)
+        except Exception as e:
+            return None, f"download failed ({e.__class__.__name__})"
+    if response.status_code != 200:
+        return None, f"HTTP {response.status_code} (publisher may block automated downloads)"
+    content = response.content
+    if len(content) > MAX_PDF_BYTES:
+        return None, f"larger than {MAX_PDF_BYTES // (1024 * 1024)} MB"
+    if not content.startswith(b"%PDF"):
+        ctype = response.headers.get("content-type", "?").split(";")[0]
+        return None, f"not a PDF (got {ctype}; likely a landing or bot-check page)"
+    return content, ""
 
 
 async def _download_pdf(url: str) -> bytes | None:
     """Download a URL and return its bytes only if it is actually a PDF."""
-    async with httpx.AsyncClient(follow_redirects=True) as client:
-        try:
-            response = await client.get(url, headers={"User-Agent": USER_AGENT}, timeout=60.0)
-            response.raise_for_status()
-        except Exception:
-            return None
-    content = response.content
-    if not content.startswith(b"%PDF") or len(content) > MAX_PDF_BYTES:
-        return None
-    return content
+    return (await _download_pdf_checked(url))[0]
 
 
 async def make_connector_save_attachment(session_id: str, parent_id: str, url: str, content: bytes) -> Any:
@@ -841,11 +877,12 @@ async def find_oa_pdf(doi: str = "", pmcid: str = "") -> str:
     doi = _sanitize_doi(doi)
     if not doi and not pmcid:
         return "Provide a DOI or a PMCID."
-    candidates = await _find_oa_pdf_urls(doi, pmcid.strip())
+    log: list[str] = []
+    candidates = await _find_oa_pdf_urls(doi, pmcid.strip(), log)
+    checked = "Sources checked:\n" + "\n".join(f"- {line}" for line in log)
     if not candidates:
-        hint = "" if os.environ.get("UNPAYWALL_EMAIL") else " (Unpaywall skipped: UNPAYWALL_EMAIL is not set)"
-        return f"No open-access PDF found{hint}."
-    return "\n".join(f"[{source}] {url}" for source, url in candidates)
+        return f"No open-access PDF found.\n{checked}"
+    return "\n".join(f"[{source}] {url}" for source, url in candidates) + f"\n\n{checked}"
 
 
 # ---------------------------------------------------------------------------
@@ -1367,22 +1404,28 @@ async def zotero_attach_pdf(itemKey: str, file_path: str = "", url: str = "") ->
         return await _attach_pdf_bytes(parent, content)
 
     if url:
-        content = await _download_pdf(url)
+        content, reason = await _download_pdf_checked(url)
         if content is None:
-            return "Could not download a PDF from that URL (not a PDF, too large, or blocked)."
+            return f"Could not download a PDF from that URL: {reason}."
         return await _attach_pdf_bytes(parent, content, source_url=url)
 
     doi = _sanitize_doi(parent.get("DOI", ""))
     pmcid = _item_pmcid(parent)
     if not doi and not pmcid:
         return "The item has no DOI or PMCID, so no open-access PDF can be looked up. Pass file_path or url."
-    for source, candidate in await _find_oa_pdf_urls(doi, pmcid):
-        content = await _download_pdf(candidate)
+    log: list[str] = []
+    for source, candidate in await _find_oa_pdf_urls(doi, pmcid, log):
+        content, reason = await _download_pdf_checked(candidate)
         if content is None:
+            log.append(f"{source} candidate {candidate}: {reason}")
             continue
         return f"[{source}] " + await _attach_pdf_bytes(parent, content, source_url=candidate)
-    hint = "" if os.environ.get("UNPAYWALL_EMAIL") else " (Unpaywall skipped: UNPAYWALL_EMAIL is not set)"
-    return f"No downloadable open-access PDF found{hint}. Try Zotero's \"Find Available PDF\" or pass file_path/url."
+    ids = ", ".join(x for x in (f"DOI {doi}" if doi else "", pmcid) if x)
+    return (
+        f"No downloadable open-access PDF found for {itemKey} ({ids}).\n"
+        + "Sources checked:\n" + "\n".join(f"- {line}" for line in log)
+        + "\nNext: try Zotero's \"Find Available PDF\", or download the PDF and pass file_path (or a direct PDF url)."
+    )
 
 
 # ---------------------------------------------------------------------------
