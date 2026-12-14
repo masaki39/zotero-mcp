@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "masaki39-zotero-mcp"
-version = "0.2.0"
+version = "0.3.0"
 description = "MCP server for Zotero integration - search, retrieve, and extract PDF text from your Zotero library"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -25,8 +25,8 @@ classifiers = [
 
 dependencies = [
     "httpx>=0.28.1",
-    "mcp[cli]>=1.7.1",
-    "PyPDF2>=3.0.0",
+    "mcp[cli]>=2,<3",
+    "pypdf>=5.0.0",
 ]
 
 [project.urls]

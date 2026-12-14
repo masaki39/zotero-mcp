@@ -1,14 +1,14 @@
 from typing import Any
 import httpx
 import re
-from mcp.server.fastmcp import FastMCP
-import PyPDF2
+from mcp.server.mcpserver import MCPServer
+import pypdf
 import urllib.parse
 import os
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
-mcp = FastMCP("zotero")
+mcp = MCPServer("zotero", version=__version__)
 
 ZOTERO_API_BASE = "http://localhost:23119/api/users/0/"
 CROSSREF_API_BASE = "https://api.crossref.org/works/"
@@ -255,7 +255,7 @@ async def zotero_read_pdf(
     pdf_path = pdf_paths[attachment_index - 1]
     try:
         with open(pdf_path, "rb") as f:
-            pdf_reader = PyPDF2.PdfReader(f)
+            pdf_reader = pypdf.PdfReader(f)
             total_pages = len(pdf_reader.pages)
             if page_number is not None:
                 if page_number < 1 or page_number > total_pages:
