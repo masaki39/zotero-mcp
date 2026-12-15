@@ -41,7 +41,7 @@ Add the following to your MCP client configuration file (e.g., `mcp.json` for Cl
 | `confirm_doi` | `doi` (required) | Fetch metadata for a DOI from CrossRef. Use this to validate a DOI before adding it to Zotero. |
 | `add_item_by_doi` | `doi` (required), `attach_pdf` (optional, default=false) | Add an item to Zotero by DOI. Validates via CrossRef and checks for duplicates before adding. With `attach_pdf`, also attaches an open-access PDF (see below). |
 | `add_item_by_pmid` | `pmid` (required; one or more PMIDs separated by commas/spaces), `attach_pdf` (optional, default=false) | Add items to Zotero by PubMed ID. If the article has a DOI, CrossRef metadata is used (same as `add_item_by_doi`, with `PMID:` added to Extra); otherwise the item is built from PubMed metadata. Duplicates (same DOI, same PMID, or identical title) are skipped, and the message says which one matched. |
-| `find_oa_pdf` | `doi` and/or `pmcid` | Find open-access PDF URLs (PMC Open Access subset, plus Unpaywall if `UNPAYWALL_EMAIL` is set). Read-only. |
+| `find_oa_pdf` | `doi` and/or `pmcid` | Find open-access / free PDF URLs (PMC Open Access subset, Unpaywall if `UNPAYWALL_EMAIL` is set, Europe PMC). Read-only; URLs are not downloaded. |
 | `zotero_list_collections` | — | List collections with their keys and item counts. |
 | `zotero_list_tags` | `q` (optional), `limit` | List tags with item counts. |
 | `zotero_get_annotations` | `itemKey` | Get PDF highlights and comments (for an item or a PDF attachment), in page order. |
@@ -63,7 +63,7 @@ Add the following to your MCP client configuration file (e.g., `mcp.json` for Cl
 | `zotero_update_collection` | `collectionKey`, `name`, `parentCollectionKey` (optional) | Rename or move a collection. |
 | `zotero_trash_collection` | `collectionKey`, `restore` (optional) | Move a collection to the trash, or restore it. Its items stay in the library. |
 | `zotero_trash_item` | `itemKey`, `restore` (optional) | Move an item to the trash, or restore it. No permanent deletion. |
-| `zotero_attach_pdf` | `itemKey`, `file_path` or `url` (optional) | Attach a PDF to an existing item: a local file, a URL, or (with neither) an open-access PDF found from the item's DOI/PMCID. |
+| `zotero_attach_pdf` | `itemKey`, `file_path` or `url` (optional) | Attach a PDF to an existing item: a local file, a URL, or (with neither) an open-access PDF found from the item's DOI/PMCID. For a PMC / Europe PMC article URL, the PMC Open Access bucket and Europe PMC copies are tried as well. |
 
 Tools carry MCP annotations (`readOnlyHint` / `destructiveHint`), so clients can auto-approve read-only tools and ask before the trash and delete tools.
 
@@ -77,7 +77,10 @@ When `attach_pdf` is true, the PDF is attached in the same connector save sessio
 
 1. PMC Open Access subset (via the PMCID from PubMed or the NCBI ID converter; downloaded from the [PMC Cloud Service](https://pmc.ncbi.nlm.nih.gov/tools/pmcaws/) bucket)
 2. Unpaywall — only if the `UNPAYWALL_EMAIL` environment variable is set (Unpaywall requires a real email address)
-3. Zotero's own OA resolver (the same mechanism as "Find Available PDF")
+3. Europe PMC ([REST API](https://europepmc.org/RestfulWebService) `fullTextUrlList`), which also covers articles that are free to read in PMC but not in the Open Access subset
+4. Zotero's own OA resolver (the same mechanism as "Find Available PDF")
+
+Every download is checked to be a real PDF (`%PDF` header) before it is attached. Note that pmc.ncbi.nlm.nih.gov and europepmc.org may answer automated clients with a browser check (CAPTCHA/Cloudflare); this server does not try to get around it. When no PDF can be downloaded, the result lists the sources tried and the PMC / Europe PMC / DOI pages to open in a browser; download the PDF there and attach it with `zotero_attach_pdf` (`file_path`).
 
 To attach a PDF to an item that already exists, use `zotero_attach_pdf` (Zotero 10+).
 

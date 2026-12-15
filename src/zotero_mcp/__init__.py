@@ -12,8 +12,9 @@ import uuid
 import hashlib
 import html
 from pathlib import Path
+from dataclasses import dataclass, field
 
-__version__ = "0.5.1"
+__version__ = "0.5.2"
 
 INSTRUCTIONS = """Tools for the user's local Zotero desktop library (Zotero must be running).
 
@@ -30,7 +31,7 @@ Adding items
 Editing (Zotero 10+ local API)
 - Read the item with zotero_get_item before editing, and change only what the user asked for.
 - zotero_update_item edits fields or note text; tags and collections have their own tools (zotero_add_tags, zotero_add_to_collection, ...), which accept several item keys at once.
-- zotero_attach_pdf attaches a PDF to an existing item: a local file, a URL, or an open-access PDF looked up from its DOI/PMCID.
+- zotero_attach_pdf attaches a PDF to an existing item: a local file, a URL, or an open-access PDF looked up from its DOI/PMCID. If no PDF can be downloaded, the result lists browser URLs for a manual download; then pass the downloaded file as file_path.
 - The first write shows an approval dialog in Zotero; ask the user to choose "Always Allow". If a write is denied or times out, tell the user to approve it in Zotero and retry.
 
 Deleting
@@ -53,6 +54,7 @@ PUBMED_ESUMMARY_URL = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fc
 NCBI_IDCONV_URL = "https://pmc.ncbi.nlm.nih.gov/tools/idconv/api/v1/articles/"
 PMC_OA_BUCKET_URL = "https://pmc-oa-opendata.s3.amazonaws.com/"
 UNPAYWALL_API_BASE = "https://api.unpaywall.org/v2/"
+EUROPEPMC_SEARCH_URL = "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
 NCBI_TOOL = "zotero-mcp"
 USER_AGENT = "zotero-mcp/1.0"
 MAX_PDF_BYTES = 100 * 1024 * 1024
@@ -564,7 +566,7 @@ def _pubmed_to_zotero_item(record: dict) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# Open-access PDF lookup (PMC Open Access subset on AWS, Unpaywall)
+# Open-access PDF lookup (PMC Open Access subset on AWS, Unpaywall, Europe PMC)
 # ---------------------------------------------------------------------------
 
 async def _doi_to_pmcid(doi: str) -> str:
@@ -583,7 +585,7 @@ async def _doi_to_pmcid(doi: str) -> str:
 async def _pmc_pdf_url(pmcid: str) -> str:
     """Find the PDF URL of the latest version of a PMC article in the PMC Open Access S3 bucket.
 
-    pmc.ncbi.nlm.nih.gov and europepmc.org block non-browser PDF downloads, but the
+    pmc.ncbi.nlm.nih.gov (and at times europepmc.org) block non-browser PDF downloads, but the
     PMC Cloud Service bucket (pmc-oa-opendata) serves the OA subset over plain HTTPS.
     """
     pmcid = pmcid.strip().upper()
@@ -654,11 +656,103 @@ async def _unpaywall_pdf_urls(doi: str) -> list[str]:
     return (await _unpaywall_lookup(doi))[0]
 
 
-async def _find_oa_pdf_urls(doi: str = "", pmcid: str = "", log: list[str] | None = None) -> list[tuple[str, str]]:
-    """Return candidate (source, url) pairs for an open-access PDF. If `log` is given, a line per source
-    describing what was checked and found is appended to it."""
-    log = log if log is not None else []
-    candidates: list[tuple[str, str]] = []
+def _europepmc_pdf_url(pmcid: str) -> str:
+    return f"https://europepmc.org/articles/{pmcid}?pdf=render"
+
+
+async def _europepmc_lookup(doi: str, pmcid: str) -> tuple[list[str], str, str]:
+    """Return (free PDF URLs, status note, PMCID) from the Europe PMC REST API.
+
+    Europe PMC also lists articles that are free to read in PMC but not in the PMC Open Access
+    subset (e.g. publisher-deposited back issues), which the PMC Cloud Service bucket does not hold.
+    """
+    if pmcid:
+        query = f"PMCID:{pmcid}"
+    elif doi:
+        query = f'DOI:"{doi}"'
+    else:
+        return [], "skipped (no DOI or PMCID)", ""
+    async with httpx.AsyncClient() as client:
+        try:
+            response = await client.get(
+                EUROPEPMC_SEARCH_URL,
+                params={"query": query, "resultType": "core", "format": "json", "pageSize": "5"},
+                headers={"User-Agent": USER_AGENT},
+                timeout=60.0,  # the core search is sometimes slow (30 s+)
+            )
+            response.raise_for_status()
+            results = response.json().get("resultList", {}).get("result", [])
+        except Exception as e:
+            return [], f"request failed ({e.__class__.__name__})", ""
+    if pmcid:
+        record = next((r for r in results if (r.get("pmcid") or "").upper() == pmcid), None)
+    else:
+        record = next((r for r in results if (r.get("doi") or "").lower() == doi.lower()), None)
+    if not record:
+        return [], "not indexed in Europe PMC", ""
+    found_pmcid = (record.get("pmcid") or pmcid).upper()
+    urls: list[str] = []
+    # Europe PMC's own links first, then the ones it took from Unpaywall etc.
+    links = sorted(
+        (record.get("fullTextUrlList") or {}).get("fullTextUrl", []),
+        key=lambda ft: ft.get("site") != "Europe_PMC",
+    )
+    for ft in links:
+        url = ft.get("url") or ""
+        if ft.get("documentStyle") == "pdf" and ft.get("availabilityCode") in ("OA", "F") and url:
+            if url.lower() not in (u.lower() for u in urls):
+                urls.append(url)
+    if found_pmcid and record.get("inEPMC") == "Y" and not urls:
+        urls.append(_europepmc_pdf_url(found_pmcid))
+    if not urls:
+        return [], "no free PDF listed", found_pmcid
+    if found_pmcid:
+        oa = "in the OA subset" if record.get("isOpenAccess") == "Y" else "free to read, not in the OA subset"
+        note = f"{found_pmcid} {oa}; {len(urls)} PDF URL(s) (europepmc.org may show a browser check to automated clients)"
+    else:
+        note = f"{len(urls)} free PDF URL(s)"
+    return urls, note, found_pmcid
+
+
+@dataclass
+class OALookup:
+    doi: str
+    pmcid: str
+    candidates: list[tuple[str, str]] = field(default_factory=list)
+    log: list[str] = field(default_factory=list)
+
+    def manual_urls(self) -> list[str]:
+        """Pages a human can open in a browser to download the PDF."""
+        urls = []
+        if self.pmcid:
+            urls += [f"https://pmc.ncbi.nlm.nih.gov/articles/{self.pmcid}/", _europepmc_pdf_url(self.pmcid)]
+        if self.doi:
+            urls.append(f"https://doi.org/{self.doi}")
+        return urls
+
+    def report(self, manual_hint: bool = True) -> str:
+        text = "Sources checked:\n" + "\n".join(f"- {line}" for line in self.log)
+        manual = self.manual_urls() if manual_hint else []
+        if manual:
+            text += (
+                "\nTo get the PDF manually, open one of these in a browser, download it, "
+                "and pass the file to zotero_attach_pdf (file_path):\n"
+                + "\n".join(f"- {u}" for u in manual)
+            )
+        return text
+
+
+async def _find_oa_pdf_urls(doi: str = "", pmcid: str = "") -> OALookup:
+    """Collect candidate (source, url) pairs for an open-access PDF, in order: PMC Open Access subset,
+    Unpaywall, Europe PMC. Each source adds a line describing what it found to the lookup log."""
+    pmcid = pmcid.strip().upper()
+    lookup = OALookup(doi=doi, pmcid=pmcid)
+    log = lookup.log
+
+    def add(source: str, url: str) -> None:
+        if url.lower() not in (u.lower() for _, u in lookup.candidates):
+            lookup.candidates.append((source, url))
+
     if not pmcid and doi:
         pmcid = await _doi_to_pmcid(doi)
         if not pmcid:
@@ -668,14 +762,28 @@ async def _find_oa_pdf_urls(doi: str = "", pmcid: str = "", log: list[str] | Non
     if pmcid:
         url = await _pmc_pdf_url(pmcid)
         if url:
-            candidates.append((f"PMC ({pmcid})", url))
+            add(f"PMC ({pmcid})", url)
             log.append(f"PMC: {pmcid} found in the Open Access subset")
         else:
             log.append(f"PMC: {pmcid} is not in the PMC Open Access subset (no redistributable PDF)")
     urls, note = await _unpaywall_lookup(doi)
     log.append(f"Unpaywall: {note}")
-    candidates.extend(("Unpaywall", url) for url in urls)
-    return candidates
+    for url in urls:
+        add("Unpaywall", url)
+    urls, note, epmc_pmcid = await _europepmc_lookup(doi, pmcid)
+    log.append(f"Europe PMC: {note}")
+    for url in urls:
+        add("Europe PMC", url)
+    lookup.pmcid = pmcid or epmc_pmcid
+    return lookup
+
+
+_BOT_CHECK_MARKERS = (b"_cf_chl", b"challenge-platform", b"just a moment", b"checking your browser", b"recaptcha", b"captcha")
+
+
+def _looks_like_bot_check(content: bytes) -> bool:
+    head = content[:20000].lower()
+    return any(marker in head for marker in _BOT_CHECK_MARKERS)
 
 
 async def _download_pdf_checked(url: str) -> tuple[bytes | None, str]:
@@ -685,9 +793,11 @@ async def _download_pdf_checked(url: str) -> tuple[bytes | None, str]:
             response = await client.get(url, headers={"User-Agent": USER_AGENT}, timeout=60.0)
         except Exception as e:
             return None, f"download failed ({e.__class__.__name__})"
+    content = response.content
+    if _looks_like_bot_check(content) and not content.startswith(b"%PDF"):
+        return None, f"blocked by a browser check (CAPTCHA/Cloudflare, HTTP {response.status_code}); open it in a browser instead"
     if response.status_code != 200:
         return None, f"HTTP {response.status_code} (publisher may block automated downloads)"
-    content = response.content
     if len(content) > MAX_PDF_BYTES:
         return None, f"larger than {MAX_PDF_BYTES // (1024 * 1024)} MB"
     if not content.startswith(b"%PDF"):
@@ -696,9 +806,33 @@ async def _download_pdf_checked(url: str) -> tuple[bytes | None, str]:
     return content, ""
 
 
-async def _download_pdf(url: str) -> bytes | None:
-    """Download a URL and return its bytes only if it is actually a PDF."""
-    return (await _download_pdf_checked(url))[0]
+_PMC_HOSTS = ("pmc.ncbi.nlm.nih.gov", "www.ncbi.nlm.nih.gov", "ncbi.nlm.nih.gov", "europepmc.org", "www.europepmc.org")
+
+
+def _pmcid_from_url(url: str) -> str:
+    """Return the PMCID of a PMC / Europe PMC article URL, or ""."""
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except ValueError:
+        return ""
+    if (parsed.hostname or "").lower() not in _PMC_HOSTS:
+        return ""
+    m = re.search(r'(?i)\bPMC(\d+)\b', parsed.path + "?" + parsed.query)
+    return f"PMC{m.group(1)}" if m else ""
+
+
+async def _pmc_url_alternatives(url: str) -> list[tuple[str, str]]:
+    """For a PMC or Europe PMC URL (often behind a browser check), return other (source, url) pairs for
+    the same article: the PMC Open Access bucket copy, then the Europe PMC PDF rendering."""
+    pmcid = _pmcid_from_url(url)
+    if not pmcid:
+        return []
+    alternatives = []
+    bucket_url = await _pmc_pdf_url(pmcid)
+    if bucket_url:
+        alternatives.append((f"PMC Open Access bucket ({pmcid})", bucket_url))
+    alternatives.append((f"Europe PMC ({pmcid})", _europepmc_pdf_url(pmcid)))
+    return [(s, u) for s, u in alternatives if u.lower() != url.lower()]
 
 
 async def make_connector_save_attachment(session_id: str, parent_id: str, url: str, content: bytes) -> Any:
@@ -741,17 +875,21 @@ async def make_connector_resolver_save(session_id: str, item_id: str) -> Any:
 
 
 async def _attach_oa_pdf(session_id: str, item_id: str, doi: str, pmcid: str) -> str:
-    for source, url in await _find_oa_pdf_urls(doi, pmcid):
-        content = await _download_pdf(url)
+    lookup = await _find_oa_pdf_urls(doi, pmcid)
+    for source, url in lookup.candidates:
+        content, reason = await _download_pdf_checked(url)
         if content is None:
+            lookup.log.append(f"{source} candidate {url}: {reason}")
             continue
         result = await make_connector_save_attachment(session_id, item_id, url, content)
         if "error" not in result:
             return f"PDF attached from {source}."
+        lookup.log.append(f"{source} candidate {url}: Zotero did not accept the attachment ({result['error'][:200]})")
     result = await make_connector_resolver_save(session_id, item_id)
     if "error" not in result:
         return "PDF attached via Zotero's OA resolver."
-    return "No open-access PDF could be attached."
+    lookup.log.append(f"Zotero OA resolver: nothing attached ({result['error'][:200]})")
+    return "No open-access PDF could be attached.\n" + lookup.report()
 
 
 # ---------------------------------------------------------------------------
@@ -808,7 +946,7 @@ async def _add_doi(
 
 @mcp.tool(annotations=WRITE_WEB)
 async def add_item_by_doi(doi: str, attach_pdf: bool = False) -> str:
-    """Add an item to the Zotero library by DOI. Fetches metadata from CrossRef, checks for duplicates by DOI, and creates the item only if it does not already exist. If attach_pdf is true, also attaches an open-access PDF (PMC, Unpaywall if UNPAYWALL_EMAIL is set, then Zotero's own OA resolver)."""
+    """Add an item to the Zotero library by DOI. Fetches metadata from CrossRef, checks for duplicates by DOI, and creates the item only if it does not already exist. If attach_pdf is true, also attaches an open-access PDF (PMC Open Access subset, Unpaywall if UNPAYWALL_EMAIL is set, Europe PMC, then Zotero's own OA resolver); if none can be downloaded, the result lists the sources tried and browser URLs for a manual download."""
     doi = _sanitize_doi(doi)
     if not doi:
         return "Invalid DOI: empty string."
@@ -873,16 +1011,14 @@ async def add_item_by_pmid(pmid: str, attach_pdf: bool = False) -> str:
 
 @mcp.tool(annotations=READ_WEB)
 async def find_oa_pdf(doi: str = "", pmcid: str = "") -> str:
-    """Find open-access PDF URLs for a DOI and/or PMCID (PMC Open Access subset, plus Unpaywall if UNPAYWALL_EMAIL is set). Read-only: does not modify Zotero. To attach a PDF to an existing item, use zotero_attach_pdf."""
+    """Find open-access / free PDF URLs for a DOI and/or PMCID (PMC Open Access subset, Unpaywall if UNPAYWALL_EMAIL is set, Europe PMC). URLs are not downloaded or checked here. Read-only: does not modify Zotero. To attach a PDF to an existing item, use zotero_attach_pdf."""
     doi = _sanitize_doi(doi)
-    if not doi and not pmcid:
+    if not doi and not pmcid.strip():
         return "Provide a DOI or a PMCID."
-    log: list[str] = []
-    candidates = await _find_oa_pdf_urls(doi, pmcid.strip(), log)
-    checked = "Sources checked:\n" + "\n".join(f"- {line}" for line in log)
-    if not candidates:
-        return f"No open-access PDF found.\n{checked}"
-    return "\n".join(f"[{source}] {url}" for source, url in candidates) + f"\n\n{checked}"
+    lookup = await _find_oa_pdf_urls(doi, pmcid)
+    if not lookup.candidates:
+        return f"No open-access PDF found.\n{lookup.report()}"
+    return "\n".join(f"[{source}] {url}" for source, url in lookup.candidates) + f"\n\n{lookup.report(manual_hint=False)}"
 
 
 # ---------------------------------------------------------------------------
@@ -1382,7 +1518,7 @@ def _item_pmcid(item: dict) -> str:
 
 @mcp.tool(annotations=WRITE_WEB)
 async def zotero_attach_pdf(itemKey: str, file_path: str = "", url: str = "") -> str:
-    """Attach a PDF to an existing Zotero item. With file_path, imports a local PDF file; with url, downloads that PDF; with neither, looks up an open-access PDF from the item's DOI/PMCID (PMC Open Access subset, plus Unpaywall if UNPAYWALL_EMAIL is set)."""
+    """Attach a PDF to an existing Zotero item. With file_path, imports a local PDF file; with url, downloads that PDF (for a PMC / Europe PMC article URL, the PMC Open Access bucket and Europe PMC copies are tried too); with neither, looks up an open-access PDF from the item's DOI/PMCID (PMC Open Access subset, Unpaywall if UNPAYWALL_EMAIL is set, Europe PMC). Only real PDFs are attached. If nothing can be downloaded, the result lists browser URLs for a manual download."""
     if not _validate_item_key(itemKey):
         return "Invalid itemKey format. Expected 8 uppercase alphanumeric characters."
     parent = await _get_item_data(itemKey)
@@ -1405,26 +1541,41 @@ async def zotero_attach_pdf(itemKey: str, file_path: str = "", url: str = "") ->
 
     if url:
         content, reason = await _download_pdf_checked(url)
-        if content is None:
+        if content is not None:
+            return await _attach_pdf_bytes(parent, content, source_url=url)
+        alternatives = await _pmc_url_alternatives(url)
+        if not alternatives:
             return f"Could not download a PDF from that URL: {reason}."
-        return await _attach_pdf_bytes(parent, content, source_url=url)
+        tried = [f"{url}: {reason}"]
+        for source, candidate in alternatives:
+            content, alt_reason = await _download_pdf_checked(candidate)
+            if content is not None:
+                return f"[{source}, instead of {url}] " + await _attach_pdf_bytes(parent, content, source_url=candidate)
+            tried.append(f"{source} {candidate}: {alt_reason}")
+        pmcid = _pmcid_from_url(url)
+        manual = OALookup(doi=_sanitize_doi(parent.get("DOI", "")), pmcid=pmcid).manual_urls()
+        return (
+            f"Could not download a PDF for {pmcid}.\nTried:\n" + "\n".join(f"- {t}" for t in tried)
+            + "\nTo get the PDF manually, open one of these in a browser, download it, and pass the file as file_path:\n"
+            + "\n".join(f"- {u}" for u in manual)
+        )
 
     doi = _sanitize_doi(parent.get("DOI", ""))
     pmcid = _item_pmcid(parent)
     if not doi and not pmcid:
         return "The item has no DOI or PMCID, so no open-access PDF can be looked up. Pass file_path or url."
-    log: list[str] = []
-    for source, candidate in await _find_oa_pdf_urls(doi, pmcid, log):
+    lookup = await _find_oa_pdf_urls(doi, pmcid)
+    for source, candidate in lookup.candidates:
         content, reason = await _download_pdf_checked(candidate)
         if content is None:
-            log.append(f"{source} candidate {candidate}: {reason}")
+            lookup.log.append(f"{source} candidate {candidate}: {reason}")
             continue
         return f"[{source}] " + await _attach_pdf_bytes(parent, content, source_url=candidate)
-    ids = ", ".join(x for x in (f"DOI {doi}" if doi else "", pmcid) if x)
+    ids = ", ".join(x for x in (f"DOI {doi}" if doi else "", lookup.pmcid) if x)
     return (
         f"No downloadable open-access PDF found for {itemKey} ({ids}).\n"
-        + "Sources checked:\n" + "\n".join(f"- {line}" for line in log)
-        + "\nNext: try Zotero's \"Find Available PDF\", or download the PDF and pass file_path (or a direct PDF url)."
+        + lookup.report()
+        + "\nAlternatively, try Zotero's \"Find Available PDF\"."
     )
 
 
